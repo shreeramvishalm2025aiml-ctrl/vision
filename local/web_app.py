@@ -407,22 +407,8 @@ HTML_PAGE = """<!DOCTYPE html>
     align-items: center;
     justify-content: center;
     overflow: hidden;
-    position: relative;
   }
-  .preview-wrap img, .preview-wrap video { max-width: 100%; max-height: 72vh; display: block; }
-  .overlay-stage {
-    position: relative;
-    display: inline-block;
-    max-width: 100%;
-    line-height: 0;
-  }
-  .overlay-stage canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;
-  }
+  .preview-wrap img { max-width: 100%; max-height: 72vh; display: block; }
   .meta-line { font-size: 0.82rem; color: var(--muted); margin-top: 10px; }
   hr.sep { border: none; border-top: 1px solid var(--border); margin: 18px 0; }
 </style>
@@ -644,59 +630,18 @@ document.getElementById("startCamBtn").addEventListener("click", async () => {
     document.getElementById("stopCamBtn").disabled = false;
     document.getElementById("scanBatchBtn").disabled = false;
     document.getElementById("captureTrainBtn").disabled = false;
-    // Render native 30 FPS live <video> in browser with crisp transparent <canvas> overlay
-    // (eliminates video freeze & cuts Render round-trip payload by ~95%!)
-    document.getElementById("previewWrap").innerHTML = `
-      <div class="overlay-stage">
-        <video id="liveVideoEl" autoplay playsinline muted></video>
-        <canvas id="overlayCanvas"></canvas>
-      </div>`;
-    const liveVideoEl = document.getElementById("liveVideoEl");
-    liveVideoEl.srcObject = browserStream;
-    await liveVideoEl.play();
-    const overlayCanvas = document.getElementById("overlayCanvas");
-
-    const drawDetections = (dets, imgW, imgH) => {
-      if (!overlayCanvas || !liveVideoEl) return;
-      overlayCanvas.width = imgW;
-      overlayCanvas.height = imgH;
-      const octx = overlayCanvas.getContext("2d");
-      octx.clearRect(0, 0, imgW, imgH);
-      const showNums = document.getElementById("showNumbers").checked;
-      octx.lineWidth = Math.max(2, Math.round(imgW / 320));
-      octx.font = `bold ${Math.max(12, Math.round(imgW / 48))}px Segoe UI, sans-serif`;
-      for (let i = 0; i < dets.length; i++) {
-        const d = dets[i];
-        const w = d.x2 - d.x1;
-        const h = d.y2 - d.y1;
-        octx.strokeStyle = "#2ecc71";
-        octx.strokeRect(d.x1, d.y1, w, h);
-        if (showNums) {
-          const label = `#${d.track_id || i + 1}`;
-          const tw = octx.measureText(label).width + 8;
-          const ly = Math.max(18, d.y1);
-          octx.fillStyle = "#2ecc71";
-          octx.fillRect(d.x1, ly - 18, tw, 18);
-          octx.fillStyle = "#0a140e";
-          octx.fillText(label, d.x1 + 4, ly - 4);
-        }
-      }
-    };
+    document.getElementById("previewWrap").innerHTML = `<img id="camStreamImg" alt="Live Camera" />`;
 
     browserLoopActive = true;
     const sendLoop = async () => {
       while (browserLoopActive && browserStream) {
         if (hiddenVideo.readyState >= 2) {
-          // Send compact 640px-wide JPEG (~20 KB instead of 120 KB) for low latency
-          const vw = hiddenVideo.videoWidth || 640;
-          const vh = hiddenVideo.videoHeight || 480;
-          const useTile = document.getElementById("useTiling").checked;
-          const sendW = useTile ? vw : Math.min(vw, 640);
-          const sendH = Math.round(vh * (sendW / vw));
-          hiddenCanvas.width = sendW;
-          hiddenCanvas.height = sendH;
-          hiddenCanvas.getContext("2d").drawImage(hiddenVideo, 0, 0, sendW, sendH);
-          const b64 = hiddenCanvas.toDataURL("image/jpeg", 0.60).split(",")[1];
+          hiddenCanvas.width = hiddenVideo.videoWidth || 640;
+          hiddenCanvas.height = hiddenVideo.videoHeight || 480;
+          const ctx = hiddenCanvas.getContext("2d");
+          ctx.drawImage(hiddenVideo, 0, 0, hiddenCanvas.width, hiddenCanvas.height);
+          const dataUrl = hiddenCanvas.toDataURL("image/jpeg", 0.72);
+          const b64 = dataUrl.split(",")[1];
           try {
             const t0 = performance.now();
             const res = await fetch("/api/detect_frame", {
@@ -708,22 +653,23 @@ document.getElementById("startCamBtn").addEventListener("click", async () => {
                 conf: parseFloat(document.getElementById("conf").value),
                 iou: parseFloat(document.getElementById("iou").value),
                 tile_size: parseInt(document.getElementById("tileSize").value, 10),
-                use_tiling: useTile,
-                skip_image: true,
+                use_tiling: document.getElementById("useTiling").checked,
+                show_numbers: document.getElementById("showNumbers").checked,
               }),
             });
             const data = await res.json();
             if (res.ok) {
-              drawDetections(data.detections, data.image_size.width, data.image_size.height);
+              const imgEl = document.getElementById("camStreamImg");
+              if (imgEl) imgEl.src = `data:image/jpeg;base64,${data.annotated_base64}`;
               const hz = (1000 / Math.max(1, performance.now() - t0)).toFixed(1);
               document.getElementById("totalCount").textContent = data.unique_total;
               document.getElementById("inViewCount").textContent = data.total_count;
               document.getElementById("infTime").textContent = `${hz} Hz`;
-              document.getElementById("tileCount").textContent = useTile ? "Tiled" : "Live";
+              document.getElementById("tileCount").textContent = document.getElementById("useTiling").checked ? "Tiled" : "Live";
             }
           } catch (e) {}
         }
-        await new Promise(r => setTimeout(r, 10));
+        await new Promise(r => setTimeout(r, 40));
       }
     };
     sendLoop();
@@ -1118,9 +1064,6 @@ def make_handler(detector: Optional[TinyPartDetector], cam_mgr: LiveCameraManage
                     tr = web_trackers.setdefault(sid, UniqueComponentTracker(match_distance=65.0, min_hits=2, max_missed=45))
                     res["detections"] = tr.update(res["detections"])
                     res["unique_total"] = tr.total_unique_count
-                if bool(body.get("skip_image", False)):
-                    self._send_json(res)
-                    return
                 annotated = annotate_image(
                     bgr,
                     res,
