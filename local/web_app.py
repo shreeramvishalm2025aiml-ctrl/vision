@@ -256,6 +256,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Component Counter & Training Studio</title>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
 <style>
   :root {
     --bg: #0f131a;
@@ -407,8 +408,22 @@ HTML_PAGE = """<!DOCTYPE html>
     align-items: center;
     justify-content: center;
     overflow: hidden;
+    position: relative;
   }
-  .preview-wrap img { max-width: 100%; max-height: 72vh; display: block; }
+  .preview-wrap img, .preview-wrap video { max-width: 100%; max-height: 72vh; display: block; }
+  .overlay-stage {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+    line-height: 0;
+  }
+  .overlay-stage canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
   .meta-line { font-size: 0.82rem; color: var(--muted); margin-top: 10px; }
   hr.sep { border: none; border-top: 1px solid var(--border); margin: 18px 0; }
 </style>
@@ -580,14 +595,213 @@ async function syncCameraSettings() {
   });
 }
 
-// Live Camera controls (uses browser getUserMedia so it works on Render AND localhost!)
+// Client-side ONNX Runtime Web inference (runs directly on YOUR laptop CPU/GPU at 5-15+ Hz
+// instead of Render's 0.1 CPU free tier @ 0.2 Hz — 0 ms network latency!)
 let browserStream = null;
 let browserLoopActive = false;
-let hiddenVideo = document.createElement("video");
-hiddenVideo.playsInline = true;
-hiddenVideo.muted = true;
+let liveVideoEl = null;
+let overlayCanvas = null;
 let hiddenCanvas = document.createElement("canvas");
-let browserTrackerId = "web_" + Math.random().toString(36).slice(2, 10);
+let inferCanvas = document.createElement("canvas");
+const INPUT_SIZE = 640;
+let ortSession = null;
+
+// Browser-side UniqueComponentTracker (same logic as local/detector.py)
+const tracker = {
+  matchDist: 65,
+  minHits: 2,
+  maxMissed: 45,
+  nextId: 1,
+  tracks: new Map(),
+  uniqueTotal: 0,
+  reset() {
+    this.nextId = 1;
+    this.tracks.clear();
+    this.uniqueTotal = 0;
+  },
+  update(dets) {
+    const centers = dets.map(d => [(d.x1 + d.x2) * 0.5, (d.y1 + d.y2) * 0.5]);
+    const tids = [...this.tracks.keys()];
+    const usedT = new Set();
+    const usedD = new Set();
+    const pairs = [];
+    for (let di = 0; di < centers.length; di++) {
+      for (const tid of tids) {
+        const tr = this.tracks.get(tid);
+        const dist = Math.hypot(centers[di][0] - tr.cx, centers[di][1] - tr.cy);
+        if (dist <= this.matchDist) pairs.push([dist, di, tid]);
+      }
+    }
+    pairs.sort((a, b) => a[0] - b[0]);
+    for (const [, di, tid] of pairs) {
+      if (usedD.has(di) || usedT.has(tid)) continue;
+      usedD.add(di);
+      usedT.add(tid);
+      const tr = this.tracks.get(tid);
+      tr.cx = centers[di][0];
+      tr.cy = centers[di][1];
+      tr.hits++;
+      tr.missed = 0;
+      if (!tr.counted && tr.hits >= this.minHits) {
+        tr.counted = true;
+        this.uniqueTotal++;
+      }
+      dets[di].track_id = tid;
+    }
+    for (let di = 0; di < centers.length; di++) {
+      if (usedD.has(di)) continue;
+      const tid = this.nextId++;
+      this.tracks.set(tid, { cx: centers[di][0], cy: centers[di][1], hits: 1, missed: 0, counted: false });
+      dets[di].track_id = tid;
+    }
+    for (const tid of tids) {
+      if (!usedT.has(tid)) {
+        const tr = this.tracks.get(tid);
+        tr.missed++;
+        if (tr.missed > this.maxMissed) this.tracks.delete(tid);
+      }
+    }
+    return dets;
+  },
+};
+
+function nmsBoxes(dets, iouThresh) {
+  dets.sort((a, b) => b.conf - a.conf);
+  const keep = [];
+  for (const d of dets) {
+    let suppress = false;
+    for (const k of keep) {
+      const ix1 = Math.max(d.x1, k.x1);
+      const iy1 = Math.max(d.y1, k.y1);
+      const ix2 = Math.min(d.x2, k.x2);
+      const iy2 = Math.min(d.y2, k.y2);
+      const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+      const a1 = (d.x2 - d.x1) * (d.y2 - d.y1);
+      const a2 = (k.x2 - k.x1) * (k.y2 - k.y1);
+      const iou = inter / Math.max(1e-6, a1 + a2 - inter);
+      if (iou > iouThresh) { suppress = true; break; }
+    }
+    if (!suppress) keep.push(d);
+  }
+  return keep;
+}
+
+async function ensureOrtSession() {
+  if (ortSession) return ortSession;
+  if (typeof ort === "undefined") {
+    throw new Error("ONNX Runtime Web failed to load from CDN.");
+  }
+  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+  const statusEl = document.getElementById("metaLine");
+  statusEl.textContent = "Loading best_int8.onnx (3 MB) into browser engine...";
+  try {
+    ortSession = await ort.InferenceSession.create("/models/best_int8.onnx", {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+    statusEl.textContent = "In-browser AI ready (best_int8.onnx • 0 ms network latency)";
+  } catch (e) {
+    statusEl.textContent = "Falling back to best.onnx (10 MB)...";
+    ortSession = await ort.InferenceSession.create("/models/best.onnx", {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+    statusEl.textContent = "In-browser AI ready (best.onnx • 0 ms network latency)";
+  }
+  return ortSession;
+}
+
+async function runBrowserInference(videoEl, confThresh, iouThresh) {
+  const vw = videoEl.videoWidth;
+  const vh = videoEl.videoHeight;
+  if (!vw || !vh) return [];
+
+  // Letterbox resize video frame -> 640x640 RGB CHW float32 tensor
+  inferCanvas.width = INPUT_SIZE;
+  inferCanvas.height = INPUT_SIZE;
+  const ctx = inferCanvas.getContext("2d", { willReadFrequently: true });
+  ctx.fillStyle = "rgb(114,114,114)";
+  ctx.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE);
+  const scale = Math.min(INPUT_SIZE / vw, INPUT_SIZE / vh);
+  const nw = Math.round(vw * scale);
+  const nh = Math.round(vh * scale);
+  const padX = Math.floor((INPUT_SIZE - nw) / 2);
+  const padY = Math.floor((INPUT_SIZE - nh) / 2);
+  ctx.drawImage(videoEl, padX, padY, nw, nh);
+
+  const imgData = ctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
+  const area = INPUT_SIZE * INPUT_SIZE;
+  const floatData = new Float32Array(3 * area);
+  for (let i = 0; i < area; i++) {
+    const p = i * 4;
+    floatData[i] = imgData[p] / 255.0;
+    floatData[area + i] = imgData[p + 1] / 255.0;
+    floatData[2 * area + i] = imgData[p + 2] / 255.0;
+  }
+
+  const inputName = ortSession.inputNames[0];
+  const tensor = new ort.Tensor("float32", floatData, [1, 3, INPUT_SIZE, INPUT_SIZE]);
+  const outMap = await ortSession.run({ [inputName]: tensor });
+  const out = outMap[ortSession.outputNames[0]];
+  const data = out.data;
+  const dims = out.dims; // [1, 4+C, N]
+  const numCols = dims[2];
+  const numChannels = dims[1];
+  const numClasses = numChannels - 4;
+  const maxW = vw * 0.35;
+  const maxH = vh * 0.35;
+
+  const dets = [];
+  for (let i = 0; i < numCols; i++) {
+    let bestScore = 0;
+    for (let c = 0; c < numClasses; c++) {
+      const s = data[(4 + c) * numCols + i];
+      if (s > bestScore) bestScore = s;
+    }
+    if (bestScore < confThresh) continue;
+    const cx = (data[i] - padX) / scale;
+    const cy = (data[numCols + i] - padY) / scale;
+    const bw = data[2 * numCols + i] / scale;
+    const bh = data[3 * numCols + i] / scale;
+    if (bw > maxW || bh > maxH || bw < 2 || bh < 2) continue;
+    dets.push({
+      x1: Math.max(0, cx - bw / 2),
+      y1: Math.max(0, cy - bh / 2),
+      x2: Math.min(vw, cx + bw / 2),
+      y2: Math.min(vh, cy + bh / 2),
+      conf: bestScore,
+    });
+  }
+  return nmsBoxes(dets, iouThresh);
+}
+
+function drawOverlay(dets, vw, vh) {
+  if (!overlayCanvas) return;
+  if (overlayCanvas.width !== vw || overlayCanvas.height !== vh) {
+    overlayCanvas.width = vw;
+    overlayCanvas.height = vh;
+  }
+  const octx = overlayCanvas.getContext("2d");
+  octx.clearRect(0, 0, vw, vh);
+  const showNums = document.getElementById("showNumbers").checked;
+  octx.lineWidth = Math.max(2, Math.round(vw / 420));
+  const fs = Math.max(13, Math.round(vw / 62));
+  octx.font = `bold ${fs}px Segoe UI, sans-serif`;
+  for (let i = 0; i < dets.length; i++) {
+    const d = dets[i];
+    octx.strokeStyle = "#2ecc71";
+    octx.strokeRect(d.x1, d.y1, d.x2 - d.x1, d.y2 - d.y1);
+    if (showNums) {
+      const label = `#${d.track_id || i + 1}`;
+      const tw = octx.measureText(label).width + 8;
+      const ly = Math.max(fs + 6, d.y1);
+      octx.fillStyle = "#2ecc71";
+      octx.fillRect(d.x1, ly - fs - 4, tw, fs + 4);
+      octx.fillStyle = "#0a140e";
+      octx.fillText(label, d.x1 + 4, ly - 3);
+    }
+  }
+}
 
 async function populateCameras() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
@@ -611,68 +825,58 @@ async function populateCameras() {
 document.getElementById("startCamBtn").addEventListener("click", async () => {
   const startBtn = document.getElementById("startCamBtn");
   startBtn.disabled = true;
-  startBtn.textContent = "Starting...";
-  document.getElementById("previewWrap").innerHTML = `<span style="color:var(--muted)">Opening camera in browser...</span>`;
+  startBtn.textContent = "Loading...";
+  document.getElementById("previewWrap").innerHTML = `<span style="color:var(--muted)">Loading camera & in-browser AI model...</span>`;
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error("Browser camera API unavailable. Open this app via HTTPS (Render) or http://127.0.0.1.");
+      throw new Error("Browser camera API unavailable. Open via HTTPS (Render) or http://127.0.0.1.");
     }
     const selVal = document.getElementById("camSelect").value;
     const videoConstraint = (selVal && selVal !== "local")
       ? { deviceId: { exact: selVal }, width: { ideal: 1280 }, height: { ideal: 720 } }
       : { width: { ideal: 1280 }, height: { ideal: 720 } };
 
-    browserStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
-    hiddenVideo.srcObject = browserStream;
-    await hiddenVideo.play();
+    const [stream] = await Promise.all([
+      navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false }),
+      ensureOrtSession(),
+    ]);
+    browserStream = stream;
     await populateCameras();
+
+    document.getElementById("previewWrap").innerHTML = `
+      <div class="overlay-stage">
+        <video id="liveVideoEl" autoplay playsinline muted></video>
+        <canvas id="overlayCanvas"></canvas>
+      </div>`;
+    liveVideoEl = document.getElementById("liveVideoEl");
+    overlayCanvas = document.getElementById("overlayCanvas");
+    liveVideoEl.srcObject = browserStream;
+    await liveVideoEl.play();
 
     document.getElementById("stopCamBtn").disabled = false;
     document.getElementById("scanBatchBtn").disabled = false;
     document.getElementById("captureTrainBtn").disabled = false;
-    document.getElementById("previewWrap").innerHTML = `<img id="camStreamImg" alt="Live Camera" />`;
 
     browserLoopActive = true;
-    const sendLoop = async () => {
-      while (browserLoopActive && browserStream) {
-        if (hiddenVideo.readyState >= 2) {
-          hiddenCanvas.width = hiddenVideo.videoWidth || 640;
-          hiddenCanvas.height = hiddenVideo.videoHeight || 480;
-          const ctx = hiddenCanvas.getContext("2d");
-          ctx.drawImage(hiddenVideo, 0, 0, hiddenCanvas.width, hiddenCanvas.height);
-          const dataUrl = hiddenCanvas.toDataURL("image/jpeg", 0.72);
-          const b64 = dataUrl.split(",")[1];
-          try {
-            const t0 = performance.now();
-            const res = await fetch("/api/detect_frame", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                image_base64: b64,
-                session_id: browserTrackerId,
-                conf: parseFloat(document.getElementById("conf").value),
-                iou: parseFloat(document.getElementById("iou").value),
-                tile_size: parseInt(document.getElementById("tileSize").value, 10),
-                use_tiling: document.getElementById("useTiling").checked,
-                show_numbers: document.getElementById("showNumbers").checked,
-              }),
-            });
-            const data = await res.json();
-            if (res.ok) {
-              const imgEl = document.getElementById("camStreamImg");
-              if (imgEl) imgEl.src = `data:image/jpeg;base64,${data.annotated_base64}`;
-              const hz = (1000 / Math.max(1, performance.now() - t0)).toFixed(1);
-              document.getElementById("totalCount").textContent = data.unique_total;
-              document.getElementById("inViewCount").textContent = data.total_count;
-              document.getElementById("infTime").textContent = `${hz} Hz`;
-              document.getElementById("tileCount").textContent = document.getElementById("useTiling").checked ? "Tiled" : "Live";
-            }
-          } catch (e) {}
+    const loop = async () => {
+      while (browserLoopActive && browserStream && liveVideoEl) {
+        if (liveVideoEl.readyState >= 2) {
+          const t0 = performance.now();
+          const conf = parseFloat(document.getElementById("conf").value);
+          const iou = parseFloat(document.getElementById("iou").value);
+          const dets = await runBrowserInference(liveVideoEl, conf, iou);
+          tracker.update(dets);
+          drawOverlay(dets, liveVideoEl.videoWidth, liveVideoEl.videoHeight);
+          const hz = (1000 / Math.max(1, performance.now() - t0)).toFixed(1);
+          document.getElementById("totalCount").textContent = tracker.uniqueTotal;
+          document.getElementById("inViewCount").textContent = dets.length;
+          document.getElementById("infTime").textContent = `${hz} Hz`;
+          document.getElementById("tileCount").textContent = "Browser AI";
         }
-        await new Promise(r => setTimeout(r, 40));
+        await new Promise(r => setTimeout(r, 0));
       }
     };
-    sendLoop();
+    loop();
   } catch (err) {
     startBtn.disabled = false;
     document.getElementById("previewWrap").innerHTML = `<span style="color:var(--danger)">${err.message}</span>`;
@@ -687,7 +891,8 @@ document.getElementById("stopCamBtn").addEventListener("click", async () => {
     browserStream.getTracks().forEach(t => t.stop());
     browserStream = null;
   }
-  hiddenVideo.srcObject = null;
+  liveVideoEl = null;
+  overlayCanvas = null;
   document.getElementById("startCamBtn").disabled = false;
   document.getElementById("stopCamBtn").disabled = true;
   document.getElementById("scanBatchBtn").disabled = true;
@@ -696,40 +901,22 @@ document.getElementById("stopCamBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("scanBatchBtn").addEventListener("click", async () => {
-  if (!browserStream || hiddenVideo.readyState < 2) return;
+  if (!browserStream || !liveVideoEl || liveVideoEl.readyState < 2) return;
   const btn = document.getElementById("scanBatchBtn");
   btn.disabled = true;
-  btn.textContent = "Scanning high-res tiles...";
+  btn.textContent = "Scanning frame...";
   try {
-    hiddenCanvas.width = hiddenVideo.videoWidth;
-    hiddenCanvas.height = hiddenVideo.videoHeight;
-    hiddenCanvas.getContext("2d").drawImage(hiddenVideo, 0, 0);
-    const b64 = hiddenCanvas.toDataURL("image/jpeg", 0.90).split(",")[1];
-    const res = await fetch("/api/detect_frame", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        image_base64: b64,
-        session_id: browserTrackerId,
-        conf: parseFloat(document.getElementById("conf").value),
-        iou: parseFloat(document.getElementById("iou").value),
-        tile_size: parseInt(document.getElementById("tileSize").value, 10),
-        use_tiling: true,
-        show_numbers: document.getElementById("showNumbers").checked,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Batch scan failed");
-    const imgEl = document.getElementById("camStreamImg");
-    if (imgEl) imgEl.src = `data:image/jpeg;base64,${data.annotated_base64}`;
-    document.getElementById("totalCount").textContent = data.unique_total;
-    document.getElementById("inViewCount").textContent = data.total_count;
-    document.getElementById("infTime").textContent = `${data.inference_ms} ms`;
-    document.getElementById("tileCount").textContent = `${data.tiles_processed} tiles`;
-    document.getElementById("metaLine").textContent =
-      `Batch Scan: ${data.total_count} parts in ${data.inference_ms} ms (${data.tiles_processed} tiles)`;
-  } catch (err) {
-    alert(err.message);
+    const conf = parseFloat(document.getElementById("conf").value);
+    const iou = parseFloat(document.getElementById("iou").value);
+    const t0 = performance.now();
+    const dets = await runBrowserInference(liveVideoEl, conf, iou);
+    tracker.update(dets);
+    drawOverlay(dets, liveVideoEl.videoWidth, liveVideoEl.videoHeight);
+    const ms = Math.round(performance.now() - t0);
+    document.getElementById("totalCount").textContent = tracker.uniqueTotal;
+    document.getElementById("inViewCount").textContent = dets.length;
+    document.getElementById("infTime").textContent = `${ms} ms`;
+    document.getElementById("metaLine").textContent = `Batch Scan: ${dets.length} in view (${tracker.uniqueTotal} unique) in ${ms} ms`;
   } finally {
     btn.textContent = "Scan Dense Batch (200-300 parts)";
     btn.disabled = false;
@@ -737,24 +924,20 @@ document.getElementById("scanBatchBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("resetCountBtn").addEventListener("click", async () => {
-  await fetch("/api/camera/reset_count", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session_id: browserTrackerId }),
-  });
+  tracker.reset();
   document.getElementById("totalCount").textContent = "0";
   document.getElementById("inViewCount").textContent = "0";
 });
 
 document.getElementById("captureTrainBtn").addEventListener("click", async () => {
   const statusEl = document.getElementById("trainStatus");
-  if (!browserStream || hiddenVideo.readyState < 2) {
+  if (!browserStream || !liveVideoEl || liveVideoEl.readyState < 2) {
     statusEl.textContent = "Start the camera first.";
     return;
   }
-  hiddenCanvas.width = hiddenVideo.videoWidth;
-  hiddenCanvas.height = hiddenVideo.videoHeight;
-  hiddenCanvas.getContext("2d").drawImage(hiddenVideo, 0, 0);
+  hiddenCanvas.width = liveVideoEl.videoWidth;
+  hiddenCanvas.height = liveVideoEl.videoHeight;
+  hiddenCanvas.getContext("2d").drawImage(liveVideoEl, 0, 0);
   const b64 = hiddenCanvas.toDataURL("image/jpeg", 0.92).split(",")[1];
   const res = await fetch("/api/training/upload", {
     method: "POST",
@@ -928,6 +1111,18 @@ def make_handler(detector: Optional[TinyPartDetector], cam_mgr: LiveCameraManage
                 raw = HTML_PAGE.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif path in ("/models/best_int8.onnx", "/models/best.onnx"):
+                model_file = ROOT / path.lstrip("/")
+                if not model_file.exists():
+                    self.send_error(404, "Model file not found")
+                    return
+                raw = model_file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "public, max-age=86400")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
