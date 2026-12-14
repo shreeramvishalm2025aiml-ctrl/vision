@@ -1,0 +1,4 @@
+# Ultra-lightweight Render deployment requirements (headless CPU + ONNX Runtime INT8)
+numpy>=1.26.0,<2.3.0
+opencv-python-headless>=4.9.0
+onnxruntime>=1.19.0

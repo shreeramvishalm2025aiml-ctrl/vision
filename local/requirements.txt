@@ -1,0 +1,13 @@
+# Lightweight Local Windows CPU Requirements
+# No PyTorch, no CUDA, no DeepSpeed needed!
+
+numpy>=1.26.0
+opencv-python>=4.9.0
+pillow>=10.0.0
+
+# Optional but recommended for 2x-4x faster Windows CPU / integrated GPU inference:
+# (If onnxruntime wheels aren't available yet on your Python version, detector.py
+# automatically falls back to OpenCV's built-in ONNX DNN backend!)
+onnxruntime>=1.19.0
+# For Windows Intel/AMD integrated GPU acceleration, you can use this instead of onnxruntime:
+# onnxruntime-directml>=1.19.0

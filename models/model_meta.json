@@ -1,0 +1,14 @@
+{
+  "model_file": "best.onnx",
+  "int8_model_file": "best_int8.onnx",
+  "model_type": "yolo11_onnx",
+  "task": "detect",
+  "input_size": 640,
+  "class_names": [
+    "sensor_component"
+  ],
+  "recommended_tile_size": 640,
+  "recommended_tile_overlap": 0.25,
+  "recommended_conf_threshold": 0.35,
+  "recommended_iou_threshold": 0.45
+}

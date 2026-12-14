@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: tiny-component-counter
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: LOW_RAM
+        value: "1"
+      - key: PORT
+        value: "10000"

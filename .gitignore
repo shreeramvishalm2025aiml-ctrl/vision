@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+outputs/
+data/raw_images/
+data/yolo_seg_dataset/
+data/*.zip
+data/cutout_sheet_*
+.env
+.venv/
+venv/
