@@ -427,13 +427,11 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
 
     <div id="camPanel">
-      <h2>1. Live Camera Feed</h2>
+      <h2>1. Live Camera Feed (Browser / USB)</h2>
       <div class="control">
         <label><span>Camera Source</span></label>
         <select id="camSelect">
-          <option value="1" selected>External USB Camera (--camera 1)</option>
-          <option value="0">Built-in Webcam (--camera 0)</option>
-          <option value="2">Camera 2</option>
+          <option value="local" selected>Auto-detect Browser / USB Camera</option>
         </select>
       </div>
       <div class="row-2">
@@ -582,38 +580,99 @@ async function syncCameraSettings() {
   });
 }
 
-// Live Camera controls
+// Live Camera controls (uses browser getUserMedia so it works on Render AND localhost!)
+let browserStream = null;
+let browserLoopActive = false;
+let hiddenVideo = document.createElement("video");
+hiddenVideo.playsInline = true;
+hiddenVideo.muted = true;
+let hiddenCanvas = document.createElement("canvas");
+let browserTrackerId = "web_" + Math.random().toString(36).slice(2, 10);
+
+async function populateCameras() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const cams = devs.filter(d => d.kind === "videoinput");
+    if (!cams.length) return;
+    const sel = document.getElementById("camSelect");
+    const prev = sel.value;
+    sel.innerHTML = "";
+    cams.forEach((c, idx) => {
+      const opt = document.createElement("option");
+      opt.value = c.deviceId;
+      opt.textContent = c.label || `Camera ${idx}`;
+      sel.appendChild(opt);
+    });
+    if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+  } catch (e) {}
+}
+
 document.getElementById("startCamBtn").addEventListener("click", async () => {
   const startBtn = document.getElementById("startCamBtn");
-  const camIdx = parseInt(document.getElementById("camSelect").value, 10);
   startBtn.disabled = true;
   startBtn.textContent = "Starting...";
-  document.getElementById("previewWrap").innerHTML = `<span style="color:var(--muted)">Opening camera ${camIdx}...</span>`;
+  document.getElementById("previewWrap").innerHTML = `<span style="color:var(--muted)">Opening camera in browser...</span>`;
   try {
-    const res = await fetch("/api/camera/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ camera_index: camIdx }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Could not start camera");
-    await syncCameraSettings();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Browser camera API unavailable. Open this app via HTTPS (Render) or http://127.0.0.1.");
+    }
+    const selVal = document.getElementById("camSelect").value;
+    const videoConstraint = (selVal && selVal !== "local")
+      ? { deviceId: { exact: selVal }, width: { ideal: 1280 }, height: { ideal: 720 } }
+      : { width: { ideal: 1280 }, height: { ideal: 720 } };
+
+    browserStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
+    hiddenVideo.srcObject = browserStream;
+    await hiddenVideo.play();
+    await populateCameras();
+
     document.getElementById("stopCamBtn").disabled = false;
     document.getElementById("scanBatchBtn").disabled = false;
     document.getElementById("captureTrainBtn").disabled = false;
-    document.getElementById("previewWrap").innerHTML =
-      `<img id="camStreamImg" src="/api/camera/stream?t=${Date.now()}" alt="Live Camera" />`;
+    document.getElementById("previewWrap").innerHTML = `<img id="camStreamImg" alt="Live Camera" />`;
 
-    if (camTimer) clearInterval(camTimer);
-    camTimer = setInterval(async () => {
-      const r = await fetch("/api/camera/status");
-      const st = await r.json();
-      if (!st.running) return;
-      document.getElementById("totalCount").textContent = st.unique_total;
-      document.getElementById("inViewCount").textContent = st.stable_count;
-      document.getElementById("infTime").textContent = `${st.det_fps} Hz`;
-      document.getElementById("tileCount").textContent = document.getElementById("useTiling").checked ? "Tiled" : "Live";
-    }, 400);
+    browserLoopActive = true;
+    const sendLoop = async () => {
+      while (browserLoopActive && browserStream) {
+        if (hiddenVideo.readyState >= 2) {
+          hiddenCanvas.width = hiddenVideo.videoWidth || 640;
+          hiddenCanvas.height = hiddenVideo.videoHeight || 480;
+          const ctx = hiddenCanvas.getContext("2d");
+          ctx.drawImage(hiddenVideo, 0, 0, hiddenCanvas.width, hiddenCanvas.height);
+          const dataUrl = hiddenCanvas.toDataURL("image/jpeg", 0.72);
+          const b64 = dataUrl.split(",")[1];
+          try {
+            const t0 = performance.now();
+            const res = await fetch("/api/detect_frame", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                image_base64: b64,
+                session_id: browserTrackerId,
+                conf: parseFloat(document.getElementById("conf").value),
+                iou: parseFloat(document.getElementById("iou").value),
+                tile_size: parseInt(document.getElementById("tileSize").value, 10),
+                use_tiling: document.getElementById("useTiling").checked,
+                show_numbers: document.getElementById("showNumbers").checked,
+              }),
+            });
+            const data = await res.json();
+            if (res.ok) {
+              const imgEl = document.getElementById("camStreamImg");
+              if (imgEl) imgEl.src = `data:image/jpeg;base64,${data.annotated_base64}`;
+              const hz = (1000 / Math.max(1, performance.now() - t0)).toFixed(1);
+              document.getElementById("totalCount").textContent = data.unique_total;
+              document.getElementById("inViewCount").textContent = data.total_count;
+              document.getElementById("infTime").textContent = `${hz} Hz`;
+              document.getElementById("tileCount").textContent = document.getElementById("useTiling").checked ? "Tiled" : "Live";
+            }
+          } catch (e) {}
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+    };
+    sendLoop();
   } catch (err) {
     startBtn.disabled = false;
     document.getElementById("previewWrap").innerHTML = `<span style="color:var(--danger)">${err.message}</span>`;
@@ -623,8 +682,12 @@ document.getElementById("startCamBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("stopCamBtn").addEventListener("click", async () => {
-  if (camTimer) { clearInterval(camTimer); camTimer = null; }
-  await fetch("/api/camera/stop", { method: "POST" });
+  browserLoopActive = false;
+  if (browserStream) {
+    browserStream.getTracks().forEach(t => t.stop());
+    browserStream = null;
+  }
+  hiddenVideo.srcObject = null;
   document.getElementById("startCamBtn").disabled = false;
   document.getElementById("stopCamBtn").disabled = true;
   document.getElementById("scanBatchBtn").disabled = true;
@@ -633,23 +696,34 @@ document.getElementById("stopCamBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("scanBatchBtn").addEventListener("click", async () => {
+  if (!browserStream || hiddenVideo.readyState < 2) return;
   const btn = document.getElementById("scanBatchBtn");
   btn.disabled = true;
   btn.textContent = "Scanning high-res tiles...";
   try {
-    const res = await fetch("/api/camera/scan_batch", {
+    hiddenCanvas.width = hiddenVideo.videoWidth;
+    hiddenCanvas.height = hiddenVideo.videoHeight;
+    hiddenCanvas.getContext("2d").drawImage(hiddenVideo, 0, 0);
+    const b64 = hiddenCanvas.toDataURL("image/jpeg", 0.90).split(",")[1];
+    const res = await fetch("/api/detect_frame", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        image_base64: b64,
+        session_id: browserTrackerId,
         conf: parseFloat(document.getElementById("conf").value),
         iou: parseFloat(document.getElementById("iou").value),
         tile_size: parseInt(document.getElementById("tileSize").value, 10),
+        use_tiling: true,
         show_numbers: document.getElementById("showNumbers").checked,
       }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Batch scan failed");
-    document.getElementById("totalCount").textContent = data.total_count;
+    const imgEl = document.getElementById("camStreamImg");
+    if (imgEl) imgEl.src = `data:image/jpeg;base64,${data.annotated_base64}`;
+    document.getElementById("totalCount").textContent = data.unique_total;
+    document.getElementById("inViewCount").textContent = data.total_count;
     document.getElementById("infTime").textContent = `${data.inference_ms} ms`;
     document.getElementById("tileCount").textContent = `${data.tiles_processed} tiles`;
     document.getElementById("metaLine").textContent =
@@ -663,20 +737,32 @@ document.getElementById("scanBatchBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("resetCountBtn").addEventListener("click", async () => {
-  await fetch("/api/camera/reset_count", { method: "POST" });
+  await fetch("/api/camera/reset_count", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: browserTrackerId }),
+  });
   document.getElementById("totalCount").textContent = "0";
   document.getElementById("inViewCount").textContent = "0";
 });
 
 document.getElementById("captureTrainBtn").addEventListener("click", async () => {
   const statusEl = document.getElementById("trainStatus");
-  const res = await fetch("/api/camera/capture", { method: "POST" });
-  const data = await res.json();
-  if (!res.ok) {
-    statusEl.textContent = data.error || "Capture failed.";
+  if (!browserStream || hiddenVideo.readyState < 2) {
+    statusEl.textContent = "Start the camera first.";
     return;
   }
-  statusEl.textContent = `Captured ${data.filename}! Total training photos: ${data.total}`;
+  hiddenCanvas.width = hiddenVideo.videoWidth;
+  hiddenCanvas.height = hiddenVideo.videoHeight;
+  hiddenCanvas.getContext("2d").drawImage(hiddenVideo, 0, 0);
+  const b64 = hiddenCanvas.toDataURL("image/jpeg", 0.92).split(",")[1];
+  const res = await fetch("/api/training/upload", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ files: [{ name: `cam_${Date.now()}.jpg`, base64: b64 }] }),
+  });
+  const data = await res.json();
+  statusEl.textContent = `Captured frame! Total training photos: ${data.total}`;
   refreshTrainStatus();
 });
 
@@ -824,6 +910,9 @@ refreshTrainStatus();
 
 
 def make_handler(detector: Optional[TinyPartDetector], cam_mgr: LiveCameraManager):
+    web_trackers: Dict[str, UniqueComponentTracker] = {}
+    web_trackers_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def _send_json(self, payload: dict, status: int = 200):
             raw = json.dumps(payload).encode("utf-8")
@@ -943,7 +1032,50 @@ def make_handler(detector: Optional[TinyPartDetector], cam_mgr: LiveCameraManage
                 return
 
             if self.path == "/api/camera/reset_count":
+                sid = str(body.get("session_id", ""))
+                if sid:
+                    with web_trackers_lock:
+                        if sid in web_trackers:
+                            web_trackers[sid].reset()
                 self._send_json(cam_mgr.reset_counter())
+                return
+
+            if self.path == "/api/detect_frame":
+                if detector is None:
+                    self._send_json({"error": "No ONNX model loaded."}, 400)
+                    return
+                img_bytes = base64.b64decode(body["image_base64"])
+                arr = np.frombuffer(img_bytes, dtype=np.uint8)
+                bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if bgr is None:
+                    self._send_json({"error": "Failed to decode frame."}, 400)
+                    return
+                res = detector.detect(
+                    bgr,
+                    conf_threshold=float(body.get("conf", 0.35)),
+                    iou_threshold=float(body.get("iou", 0.45)),
+                    use_tiling=bool(body.get("use_tiling", False)),
+                    tile_size=int(body.get("tile_size", 640)),
+                    tile_overlap=0.20,
+                    include_full_image=False,
+                )
+                sid = str(body.get("session_id", "default"))
+                with web_trackers_lock:
+                    tr = web_trackers.setdefault(sid, UniqueComponentTracker(match_distance=65.0, min_hits=2, max_missed=45))
+                    res["detections"] = tr.update(res["detections"])
+                    res["unique_total"] = tr.total_unique_count
+                annotated = annotate_image(
+                    bgr,
+                    res,
+                    show_labels=True,
+                    show_numbers=bool(body.get("show_numbers", True)),
+                )
+                ok, enc = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if not ok:
+                    self._send_json({"error": "Failed to encode frame."}, 500)
+                    return
+                res["annotated_base64"] = base64.b64encode(enc.tobytes()).decode("ascii")
+                self._send_json(res)
                 return
 
             if self.path == "/api/camera/capture":
