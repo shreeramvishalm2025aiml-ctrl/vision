@@ -456,9 +456,6 @@ HTML_PAGE = """<!DOCTYPE html>
       <button id="scanBatchBtn" class="btn-primary" style="background:#f59e0b;color:#140e04;" disabled>
         Scan Dense Batch (200-300 parts)
       </button>
-      <button id="resetCountBtn" class="btn-secondary" style="border-color:var(--warn);color:var(--warn);">
-        Reset Unique Counter (New Batch)
-      </button>
       <button id="captureTrainBtn" class="btn-info" disabled>
         Capture Frame to Training Folder
       </button>
@@ -518,8 +515,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <section class="card">
     <h2>Live Feed / Detection View</h2>
     <div class="kpi-grid">
-      <div class="kpi"><div class="label">Unique Total (Remembered)</div><div class="val" id="totalCount">—</div></div>
-      <div class="kpi"><div class="label">In View Now</div><div class="val" id="inViewCount" style="color:var(--accent-2)">—</div></div>
+      <div class="kpi"><div class="label">Total Parts</div><div class="val" id="totalCount">—</div></div>
       <div class="kpi"><div class="label">Inference Speed</div><div class="val" id="infTime" style="color:var(--accent-2)">—</div></div>
       <div class="kpi"><div class="label">Mode / Tiles</div><div class="val" id="tileCount" style="color:#eef2f7">—</div></div>
     </div>
@@ -865,11 +861,9 @@ document.getElementById("startCamBtn").addEventListener("click", async () => {
           const conf = parseFloat(document.getElementById("conf").value);
           const iou = parseFloat(document.getElementById("iou").value);
           const dets = await runBrowserInference(liveVideoEl, conf, iou);
-          tracker.update(dets);
           drawOverlay(dets, liveVideoEl.videoWidth, liveVideoEl.videoHeight);
           const hz = (1000 / Math.max(1, performance.now() - t0)).toFixed(1);
-          document.getElementById("totalCount").textContent = tracker.uniqueTotal;
-          document.getElementById("inViewCount").textContent = dets.length;
+          document.getElementById("totalCount").textContent = dets.length;
           document.getElementById("infTime").textContent = `${hz} Hz`;
           document.getElementById("tileCount").textContent = "Browser AI";
         }
@@ -910,23 +904,15 @@ document.getElementById("scanBatchBtn").addEventListener("click", async () => {
     const iou = parseFloat(document.getElementById("iou").value);
     const t0 = performance.now();
     const dets = await runBrowserInference(liveVideoEl, conf, iou);
-    tracker.update(dets);
     drawOverlay(dets, liveVideoEl.videoWidth, liveVideoEl.videoHeight);
     const ms = Math.round(performance.now() - t0);
-    document.getElementById("totalCount").textContent = tracker.uniqueTotal;
-    document.getElementById("inViewCount").textContent = dets.length;
+    document.getElementById("totalCount").textContent = dets.length;
     document.getElementById("infTime").textContent = `${ms} ms`;
-    document.getElementById("metaLine").textContent = `Batch Scan: ${dets.length} in view (${tracker.uniqueTotal} unique) in ${ms} ms`;
+    document.getElementById("metaLine").textContent = `Batch Scan: ${dets.length} parts in ${ms} ms`;
   } finally {
     btn.textContent = "Scan Dense Batch (200-300 parts)";
     btn.disabled = false;
   }
-});
-
-document.getElementById("resetCountBtn").addEventListener("click", async () => {
-  tracker.reset();
-  document.getElementById("totalCount").textContent = "0";
-  document.getElementById("inViewCount").textContent = "0";
 });
 
 document.getElementById("captureTrainBtn").addEventListener("click", async () => {
