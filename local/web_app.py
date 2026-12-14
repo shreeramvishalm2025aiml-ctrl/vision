@@ -474,8 +474,8 @@ HTML_PAGE = """<!DOCTYPE html>
     <hr class="sep" />
     <h2>Detection Settings</h2>
     <div class="control">
-      <label><span>Confidence Threshold</span><span id="confVal">0.35</span></label>
-      <input id="conf" type="range" min="0.05" max="0.95" step="0.05" value="0.35" />
+      <label><span>Confidence Threshold</span><span id="confVal">0.25</span></label>
+      <input id="conf" type="range" min="0.05" max="0.95" step="0.05" value="0.25" />
     </div>
     <div class="control">
       <label><span>NMS IoU Threshold</span><span id="iouVal">0.45</span></label>
@@ -486,7 +486,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <input id="tileSize" type="range" min="320" max="1280" step="64" value="640" />
     </div>
     <label class="check-row">
-      <input id="useTiling" type="checkbox" /> Enable SAHI Tiling (for tiny/distant parts)
+      <input id="useTiling" type="checkbox" checked /> Enable SAHI Tiling (for 100-300 tiny parts)
     </label>
     <label class="check-row">
       <input id="showNumbers" type="checkbox" checked /> Show #1, #2 part numbers
@@ -661,21 +661,23 @@ const tracker = {
   },
 };
 
-function nmsBoxes(dets, iouThresh) {
+function nmsBoxes(dets, iouThresh, iosThresh = 0.70) {
   dets.sort((a, b) => b.conf - a.conf);
   const keep = [];
   for (const d of dets) {
     let suppress = false;
+    const a1 = (d.x2 - d.x1) * (d.y2 - d.y1);
     for (const k of keep) {
       const ix1 = Math.max(d.x1, k.x1);
       const iy1 = Math.max(d.y1, k.y1);
       const ix2 = Math.min(d.x2, k.x2);
       const iy2 = Math.min(d.y2, k.y2);
       const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
-      const a1 = (d.x2 - d.x1) * (d.y2 - d.y1);
+      if (inter <= 0) continue;
       const a2 = (k.x2 - k.x1) * (k.y2 - k.y1);
       const iou = inter / Math.max(1e-6, a1 + a2 - inter);
-      if (iou > iouThresh) { suppress = true; break; }
+      const ios = inter / Math.max(1e-6, Math.min(a1, a2));
+      if (iou > iouThresh || ios > iosThresh) { suppress = true; break; }
     }
     if (!suppress) keep.push(d);
   }
@@ -707,23 +709,18 @@ async function ensureOrtSession() {
   return ortSession;
 }
 
-async function runBrowserInference(videoEl, confThresh, iouThresh) {
-  const vw = videoEl.videoWidth;
-  const vh = videoEl.videoHeight;
-  if (!vw || !vh) return [];
-
-  // Letterbox resize video frame -> 640x640 RGB CHW float32 tensor
+async function runSingleCropInference(sourceEl, sx, sy, sw, sh, confThresh) {
   inferCanvas.width = INPUT_SIZE;
   inferCanvas.height = INPUT_SIZE;
   const ctx = inferCanvas.getContext("2d", { willReadFrequently: true });
   ctx.fillStyle = "rgb(114,114,114)";
   ctx.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE);
-  const scale = Math.min(INPUT_SIZE / vw, INPUT_SIZE / vh);
-  const nw = Math.round(vw * scale);
-  const nh = Math.round(vh * scale);
+  const scale = Math.min(INPUT_SIZE / sw, INPUT_SIZE / sh);
+  const nw = Math.round(sw * scale);
+  const nh = Math.round(sh * scale);
   const padX = Math.floor((INPUT_SIZE - nw) / 2);
   const padY = Math.floor((INPUT_SIZE - nh) / 2);
-  ctx.drawImage(videoEl, padX, padY, nw, nh);
+  ctx.drawImage(sourceEl, sx, sy, sw, sh, padX, padY, nw, nh);
 
   const imgData = ctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
   const area = INPUT_SIZE * INPUT_SIZE;
@@ -742,10 +739,9 @@ async function runBrowserInference(videoEl, confThresh, iouThresh) {
   const data = out.data;
   const dims = out.dims; // [1, 4+C, N]
   const numCols = dims[2];
-  const numChannels = dims[1];
-  const numClasses = numChannels - 4;
-  const maxW = vw * 0.35;
-  const maxH = vh * 0.35;
+  const numClasses = dims[1] - 4;
+  const maxW = sw * 0.35;
+  const maxH = sh * 0.35;
 
   const dets = [];
   for (let i = 0; i < numCols; i++) {
@@ -761,14 +757,56 @@ async function runBrowserInference(videoEl, confThresh, iouThresh) {
     const bh = data[3 * numCols + i] / scale;
     if (bw > maxW || bh > maxH || bw < 2 || bh < 2) continue;
     dets.push({
-      x1: Math.max(0, cx - bw / 2),
-      y1: Math.max(0, cy - bh / 2),
-      x2: Math.min(vw, cx + bw / 2),
-      y2: Math.min(vh, cy + bh / 2),
+      x1: Math.max(0, cx - bw / 2) + sx,
+      y1: Math.max(0, cy - bh / 2) + sy,
+      x2: Math.min(sw, cx + bw / 2) + sx,
+      y2: Math.min(sh, cy + bh / 2) + sy,
       conf: bestScore,
     });
   }
-  return nmsBoxes(dets, iouThresh);
+  return dets;
+}
+
+function generateTiles(width, height, tileSize, overlap = 0.25) {
+  if (width <= tileSize && height <= tileSize) return [[0, 0, width, height]];
+  const stride = Math.max(1, Math.round(tileSize * (1 - overlap)));
+  const xs = [];
+  const ys = [];
+  for (let x = 0; x <= Math.max(0, width - tileSize); x += stride) xs.push(x);
+  for (let y = 0; y <= Math.max(0, height - tileSize); y += stride) ys.push(y);
+  if (!xs.length || xs[xs.length - 1] + tileSize < width) xs.push(Math.max(0, width - tileSize));
+  if (!ys.length || ys[ys.length - 1] + tileSize < height) ys.push(Math.max(0, height - tileSize));
+  const tiles = [];
+  for (const y0 of [...new Set(ys)]) {
+    for (const x0 of [...new Set(xs)]) {
+      tiles.push([x0, y0, Math.min(width - x0, tileSize), Math.min(height - y0, tileSize)]);
+    }
+  }
+  return tiles;
+}
+
+async function runBrowserInference(videoEl, confThresh, iouThresh, forceTiling = null) {
+  const vw = videoEl.videoWidth;
+  const vh = videoEl.videoHeight;
+  if (!vw || !vh) return { dets: [], tiles: 0 };
+
+  const useTiling = forceTiling !== null ? forceTiling : document.getElementById("useTiling").checked;
+  const tileSize = parseInt(document.getElementById("tileSize").value, 10) || 640;
+
+  let allDets = [];
+  let tilesCount = 0;
+  if (useTiling && (vw > tileSize || vh > tileSize)) {
+    const tiles = generateTiles(vw, vh, tileSize, 0.25);
+    for (const [sx, sy, sw, sh] of tiles) {
+      const part = await runSingleCropInference(videoEl, sx, sy, sw, sh, confThresh);
+      allDets = allDets.concat(part);
+      tilesCount++;
+    }
+  } else {
+    allDets = await runSingleCropInference(videoEl, 0, 0, vw, vh, confThresh);
+    tilesCount = 1;
+  }
+  return { dets: nmsBoxes(allDets, iouThresh, 0.70), tiles: tilesCount };
 }
 
 function drawOverlay(dets, vw, vh) {
@@ -860,12 +898,12 @@ document.getElementById("startCamBtn").addEventListener("click", async () => {
           const t0 = performance.now();
           const conf = parseFloat(document.getElementById("conf").value);
           const iou = parseFloat(document.getElementById("iou").value);
-          const dets = await runBrowserInference(liveVideoEl, conf, iou);
-          drawOverlay(dets, liveVideoEl.videoWidth, liveVideoEl.videoHeight);
+          const out = await runBrowserInference(liveVideoEl, conf, iou);
+          drawOverlay(out.dets, liveVideoEl.videoWidth, liveVideoEl.videoHeight);
           const hz = (1000 / Math.max(1, performance.now() - t0)).toFixed(1);
-          document.getElementById("totalCount").textContent = dets.length;
+          document.getElementById("totalCount").textContent = out.dets.length;
           document.getElementById("infTime").textContent = `${hz} Hz`;
-          document.getElementById("tileCount").textContent = "Browser AI";
+          document.getElementById("tileCount").textContent = `${out.tiles} tile(s)`;
         }
         await new Promise(r => setTimeout(r, 0));
       }
@@ -903,12 +941,13 @@ document.getElementById("scanBatchBtn").addEventListener("click", async () => {
     const conf = parseFloat(document.getElementById("conf").value);
     const iou = parseFloat(document.getElementById("iou").value);
     const t0 = performance.now();
-    const dets = await runBrowserInference(liveVideoEl, conf, iou);
-    drawOverlay(dets, liveVideoEl.videoWidth, liveVideoEl.videoHeight);
+    const out = await runBrowserInference(liveVideoEl, conf, iou, true);
+    drawOverlay(out.dets, liveVideoEl.videoWidth, liveVideoEl.videoHeight);
     const ms = Math.round(performance.now() - t0);
-    document.getElementById("totalCount").textContent = dets.length;
+    document.getElementById("totalCount").textContent = out.dets.length;
     document.getElementById("infTime").textContent = `${ms} ms`;
-    document.getElementById("metaLine").textContent = `Batch Scan: ${dets.length} parts in ${ms} ms`;
+    document.getElementById("tileCount").textContent = `${out.tiles} tile(s)`;
+    document.getElementById("metaLine").textContent = `Dense Batch Scan: ${out.dets.length} parts across ${out.tiles} overlapping tiles in ${ms} ms`;
   } finally {
     btn.textContent = "Scan Dense Batch (200-300 parts)";
     btn.disabled = false;
